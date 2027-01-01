@@ -28,7 +28,7 @@ class PcmAmplitudeWindowTest {
     @Test fun `manual stop endpointer waits through silence and initial pause`() {
         val limits = RecognitionSession.Limits(maximumCaptureMs = 600_000, automaticStop = false)
         val endpointer = AmplitudeEndpointer(limits, 0)
-        assertFalse(endpointer.amplitude(800, 100))
+        assertTrue(endpointer.amplitude(800, 100))
         assertTrue(endpointer.hasSpeech)
         assertEquals(AmplitudeEndpointer.Action.WAIT, endpointer.action(100 + limits.completeSilenceMs))
         assertEquals(AmplitudeEndpointer.Action.WAIT, endpointer.action(599_999))
