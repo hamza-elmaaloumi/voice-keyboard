@@ -144,7 +144,6 @@ internal object ExternalDictationSession {
         val previous = current.previousImeId
         state = null
         appContext = null
-        handler.removeCallbacks(timeout)
         DiagnosticLog.record(TAG, "Timed out waiting for capture stage=${current.stage}")
         notifyListeners()
         if (context != null && previous != null) {
