@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository == 'rustemar/voice-keyboard'
     # Pinned rather than ubuntu-latest: F-Droid rebuilds every release and ships it only if the
     # bytes match this APK, so a new runner image is taken on purpose, after comparing builds.
     runs-on: ubuntu-24.04

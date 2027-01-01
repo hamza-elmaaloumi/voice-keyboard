@@ -2,6 +2,7 @@ package com.tyraen.voicekeyboard.feature.recognition
 
 import com.tyraen.voicekeyboard.core.config.SpeechAuthMode
 import com.tyraen.voicekeyboard.feature.audio.CaptureFinalization
+import com.tyraen.voicekeyboard.feature.transcription.OnDeviceSpeech
 import com.tyraen.voicekeyboard.feature.transcription.SpeechToTextClient
 import com.tyraen.voicekeyboard.feature.transcription.TranscriptionConfig
 import kotlinx.coroutines.CancellationException
@@ -132,6 +133,17 @@ class RecognitionSessionTest {
         assertFalse(cloud.session.start(config.copy(endpoint = "https://eu.openrouter.ai/api/v1/audio/transcriptions")))
         assertFalse(cloud.microphoneHeld)
         assertTrue(cloud.requests.isEmpty())
+    }
+
+    @Test fun `local device endpoint accepts recognition without an API key`() = runTest {
+        val f = Fixture(this)
+        val local = f.config.copy(apiKey = "", endpoint = OnDeviceSpeech.ENDPOINT, model = "tinyasr", language = "ar")
+        assertTrue(f.session.start(local))
+        f.session.stop()
+        runCurrent()
+        assertEquals(1, f.calls)
+        assertEquals(local.copy(recordingDurationMs = 800), f.requests.single())
+        assertEquals(listOf("ready", "end", "result:recognized words"), f.events)
     }
 
     @Test fun `explicit stop uploads quiet speech once with request language and duration`() = runTest {

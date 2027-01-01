@@ -1,0 +1,178 @@
+name: Fork offline APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-offline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'hamza-elmaaloumi/voice-keyboard'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SPEECH_RUNTIME_AAR: build/onnxruntime/onnxruntime-reduced.aar
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: true
+
+      - name: Locate Gradle user home
+        run: echo "GRADLE_USER_HOME=${GRADLE_USER_HOME:-$HOME/.gradle}" >> "$GITHUB_ENV"
+
+      - name: Restore Gradle dependencies
+        id: gradle-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ env.GRADLE_USER_HOME }}/caches
+            ${{ env.GRADLE_USER_HOME }}/wrapper
+          key: setup-java-${{ runner.os }}-x64-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'buildSrc/**/Versions.kt', 'buildSrc/**/Dependencies.kt', 'gradle/*.versions.toml', '**/versions.properties') }}
+          restore-keys: setup-java-${{ runner.os }}-x64-gradle-
+
+      - name: Run early tool and unit tests
+        run: |
+          python3 -m unittest discover -s tools/onnxruntime -p 'test_*.py'
+          python3 -m unittest discover -s tools -p 'test_verify_*.py'
+          python3 -m unittest discover -s tools/sources
+          ./gradlew testDebugUnitTest
+
+      - name: Restore dependency source archive cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/voice-keyboard/sources
+          key: dependency-source-zips-${{ runner.os }}-${{ hashFiles('tools/sources/bundles.tsv', 'tools/sources/files.tsv') }}
+
+      - name: Restore dependency sources from the public archive
+        run: python3 tools/sources/restore.py
+
+      - name: Restore speech runtime build cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            external/onnxruntime
+            build/onnxruntime
+            ~/.cache/voice-keyboard/onnxruntime
+          key: speech-runtime-${{ runner.os }}-${{ hashFiles('tools/local-asr/gigaam/required_operators.config', 'tools/onnxruntime/**', '!tools/onnxruntime/**/__pycache__/**', '!tools/onnxruntime/**/*.pyc', 'app/src/main/assets/silero_vad.*', 'tools/sources/bundles.tsv') }}
+          restore-keys: speech-runtime-${{ runner.os }}-
+
+      - name: Check restored speech runtime sources
+        run: |
+          if [ -e external/onnxruntime ]; then
+            if ! python3 tools/onnxruntime/build.py verify \
+              --work-dir external/onnxruntime --model app/src/main/assets/silero_vad.ort; then
+              rm -rf -- external/onnxruntime build/onnxruntime
+            fi
+          fi
+
+      - name: Supply pinned ONNX Runtime archives from the source bundle
+        run: |
+          archives="$HOME/.cache/voice-keyboard/onnxruntime/archives"
+          mkdir -p "$archives"
+          cp native-sources/archives/* "$archives/"
+
+      - name: Set up pinned Android NDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"'
+
+      - name: Prepare speech runtime sources
+        run: ./gradlew prepareSpeechRuntime
+
+      - name: Build speech runtime from source
+        run: ./gradlew buildSpeechRuntime -PspeechRuntimeJobs=3
+
+      - name: Build ARM64 dictation engines and test the release variant
+        env:
+          ARM64_ONLY: 'true'
+          RUSTUP_TOOLCHAIN: '1.101.0'
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target aarch64-linux-android
+          python3 -m venv "$RUNNER_TEMP/native"
+          source "$RUNNER_TEMP/native/bin/activate"
+          pip install cmake==3.31.6 ninja==1.11.1.4
+          bash tools/local-asr/tinyasr/build.sh
+          cargo test --offline --lib --features c-api \
+            --manifest-path build/local-asr/tinyasr/patched/Cargo.toml \
+            --target-dir build/local-asr/tinyasr/target
+          bash tools/local-asr/build.sh
+          ./gradlew :app:testReleaseUnitTest :app:lintRelease -PspeechRuntimeAar="$SPEECH_RUNTIME_AAR"
+
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          [ -n "$KEYSTORE_BASE64" ] || { echo "::error::KEYSTORE_BASE64 secret is empty"; exit 1; }
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release-keystore.p12"
+
+      - name: Build release APK
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.p12
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease -PspeechRuntimeAar="$SPEECH_RUNTIME_AAR"
+
+      - name: Verify tested speech runtime and model in APK
+        run: |
+          python3 tools/verify_speech_apk.py \
+            --apk app/build/outputs/apk/release/VoiceKeyboard.apk \
+            --aar "$SPEECH_RUNTIME_AAR" \
+            --model app/src/main/assets/silero_vad.ort \
+            --combined
+
+      - name: Check APK size and fork developer certificate
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for v in KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!v}" ] || { echo "::error::$v secret is empty; refusing to release an unsigned APK"; exit 1; }
+          done
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          APK=app/build/outputs/apk/release/VoiceKeyboard.apk
+          [ "$(stat -c %s "$APK")" -le 67108864 ] || { echo "::error::APK exceeds the updater limit"; exit 1; }
+          "$APKSIGNER" verify --print-certs "$APK" > "$RUNNER_TEMP/certificates.txt"
+          cat "$RUNNER_TEMP/certificates.txt"
+          EXPECTED=928889e5408fb204b71f002ddc98700a0cbe8675c3c2e16d3b59618cbfeac8ce
+          ACTUAL=$(awk '/certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/certificates.txt" | sort -u)
+          [ "$ACTUAL" = "$EXPECTED" ] || { echo "::error::Unexpected release signing certificate"; exit 1; }
+
+      - name: Get version info
+        id: version
+        run: |
+          VERSION_NAME=$(grep 'versionName' app/build.gradle.kts | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          SHORT_SHA=${GITHUB_SHA::7}
+          echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: VoiceKeyboard-${{ steps.version.outputs.name }}-${{ steps.version.outputs.sha }}
+          path: app/build/outputs/apk/release/*.apk
+
+      - name: Save Gradle dependencies
+        if: steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ env.GRADLE_USER_HOME }}/caches
+            ${{ env.GRADLE_USER_HOME }}/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
