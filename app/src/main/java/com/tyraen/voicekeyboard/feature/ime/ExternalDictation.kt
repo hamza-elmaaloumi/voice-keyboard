@@ -136,7 +136,7 @@ internal object ExternalDictationSession {
     private var stageSince = 0L
     private var appContext: Context? = null
 
-    private val timeout = Runnable {
+    private val timeout: Runnable = Runnable {
         val current = state ?: return@Runnable
         val elapsed = SystemClock.elapsedRealtime() - stageSince
         if (!ExternalDictationRules.startupExpired(current, elapsed)) return@Runnable
@@ -188,7 +188,7 @@ internal object ExternalDictationSession {
     }
 
     fun startCapture(id: Long): ExternalDictationState? =
-        update(id) { ExternalDictationRules.startCapture(it) }?.also(::scheduleTimeout)
+        update(id) { ExternalDictationRules.startCapture(it) }?.also { scheduleTimeout() }
 
     fun registerWork(id: Long, workId: String): Boolean =
         update(id) { ExternalDictationRules.registerWork(it, workId) } != null
