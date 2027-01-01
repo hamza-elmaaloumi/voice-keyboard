@@ -1,9 +1,11 @@
 package com.tyraen.voicekeyboard.feature.recognition
 
+import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -13,6 +15,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.ProgressBar
@@ -31,6 +34,10 @@ import com.tyraen.voicekeyboard.core.config.UserPreferences
 import com.tyraen.voicekeyboard.core.locale.InterfaceLanguageManager
 import com.tyraen.voicekeyboard.core.logging.DiagnosticLog
 import com.tyraen.voicekeyboard.core.ui.ImeHeightTracker
+import com.tyraen.voicekeyboard.feature.ime.DictationInputMethod
+import com.tyraen.voicekeyboard.feature.ime.ExternalDictationRestore
+import com.tyraen.voicekeyboard.feature.ime.ExternalDictationRules
+import com.tyraen.voicekeyboard.feature.ime.ExternalDictationSession
 import com.tyraen.voicekeyboard.feature.setup.AdvancedSettingsActivity
 import com.tyraen.voicekeyboard.feature.setup.MicPermission
 import com.tyraen.voicekeyboard.feature.setup.MicrophonePermissionActivity
@@ -43,6 +50,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Compact bottom sheet that returns a standard activity result for ACTION_RECOGNIZE_SPEECH. */
 class RecognitionActivity : AppCompatActivity() {
@@ -72,6 +80,8 @@ class RecognitionActivity : AppCompatActivity() {
     private lateinit var settings: Button
     private lateinit var stateIcon: ImageView
     private lateinit var sheet: View
+    private var trampolinePending = false
+    private var resumed = false
 
     override fun attachBaseContext(newBase: Context) =
         super.attachBaseContext(InterfaceLanguageManager.applyTo(newBase))
@@ -99,6 +109,129 @@ class RecognitionActivity : AppCompatActivity() {
             overrideActivityTransition(Activity.OVERRIDE_TRANSITION_OPEN, 0, 0)
             overrideActivityTransition(Activity.OVERRIDE_TRANSITION_CLOSE, 0, 0)
         }
+        if (launchRequest && trampolineCandidate()) {
+            trampolinePending = true
+            scope.launch {
+                val accepted = disclosureAccepted()
+                if (isFinishing || isDestroyed) return@launch
+                val route = ExternalDictationTrampoline.route(
+                    freshLaunch = true,
+                    recognitionEnabled = options.recognitionEnabled,
+                    localMode = RecognitionAccess.localMode(),
+                    localRouteSelected = RecognitionAccess.selectedLocalRoute() != null,
+                    allowedInWindow = inputMode.allowedInWindow,
+                    micGranted = MicPermission.isGranted(this@RecognitionActivity),
+                    disclosureAccepted = accepted,
+                    requestValid = validWindowRequest(),
+                    sessionActive = ExternalDictationSession.current != null,
+                    secureSettingsGranted = secureSettingsGranted(),
+                    ownImeEnabled = ownImeEnabled(),
+                    selectedIme = ExternalDictationRestore.selectedIme(this@RecognitionActivity),
+                    ownPackage = packageName,
+                    ownImeId = ownImeId(),
+                    serviceListening = ExternalDictationSession.hasListener
+                )
+                if (route == ExternalDictationRoute.IME_SLOT && startInImeSlot()) {
+                    trampolinePending = false
+                    finishWithoutTransition()
+                    return@launch
+                }
+                trampolinePending = false
+                showSheet()
+                if (resumed && launchRequest) {
+                    launchRequest = false
+                    startRecognition()
+                }
+            }
+            return
+        }
+        showSheet()
+    }
+
+    private suspend fun disclosureAccepted(): Boolean {
+        if (!MicPermission.requiresDisclosure) return true
+        return try {
+            withTimeoutOrNull(2_000) { ServiceLocator.preferenceStore.isMicDisclosureAccepted() } ?: false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun validWindowRequest(): Boolean = try {
+        val extras = intent.extras
+        @Suppress("DEPRECATION")
+        DictationWindowRequest(
+            extras?.get(RecognizerIntent.EXTRA_LANGUAGE),
+            extras.requestsOfflineRecognition()
+        )
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun secureSettingsGranted(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun ownImeId(): String =
+        ComponentName(this, DictationInputMethod::class.java).flattenToShortString()
+
+    private fun ownImeEnabled(): Boolean = runCatching {
+        getSystemService(InputMethodManager::class.java)?.enabledInputMethodList?.any {
+            it.packageName == packageName && it.serviceName == DictationInputMethod::class.java.name
+        } == true
+    }.getOrDefault(false)
+
+    /** Synchronous gates checked before waiting on the disclosure preference read. */
+    private fun trampolineCandidate(): Boolean {
+        if (!options.recognitionEnabled) return false
+        if (!RecognitionAccess.localMode()) return false
+        if (RecognitionAccess.selectedLocalRoute() == null) return false
+        if (!inputMode.allowedInWindow) return false
+        if (!MicPermission.isGranted(this)) return false
+        if (ExternalDictationSession.current != null) return false
+        if (!secureSettingsGranted()) return false
+        if (!validWindowRequest()) return false
+        if (!ownImeEnabled()) return false
+        val selected = ExternalDictationRestore.selectedIme(this)
+        if (selected.isNullOrBlank()) return false
+        if (ExternalDictationRules.isOwnIme(selected, packageName, ownImeId()) &&
+            !ExternalDictationSession.hasListener
+        ) return false
+        return true
+    }
+
+    /**
+     * Arms the in-process handoff and asks Android to select Voice Keyboard's own IME. The forced
+     * panel then replaces the keyboard slot exactly where the caller's keyboard was.
+     */
+    private fun startInImeSlot(): Boolean {
+        if (isFinishing || isDestroyed) return false
+        val ownIme = ownImeId()
+        val selected = ExternalDictationRestore.selectedIme(this) ?: return false
+        val ownSelected = ExternalDictationRules.isOwnIme(selected, packageName, ownIme)
+        if (ownSelected && !ExternalDictationSession.hasListener) return false
+        val previousImeId = ExternalDictationRules.previousImeToRestore(selected, packageName, ownIme)
+        if (!ownSelected && previousImeId == null) return false
+        // Capture the caller keyboard's height while it is still the selected keyboard.
+        val heightPx = ImeHeightTracker.resolveHeightPx(this)
+        val state = ExternalDictationSession.arm(this, previousImeId, heightPx) ?: return false
+        if (previousImeId != null) {
+            val written = ExternalDictationRestore.writeDefaultIme(this, ownIme)
+            if (!written) {
+                ExternalDictationSession.finish(state.id)
+                DiagnosticLog.record("Recognition", "Trampoline switch write failed; using sheet")
+                return false
+            }
+        }
+        DiagnosticLog.record("Recognition", "Trampoline armed switch=${previousImeId != null} height=$heightPx")
+        return true
+    }
+
+    /** The Round 3 focusable sheet; also the automatic fallback whenever the trampoline is ineligible. */
+    private fun showSheet() {
         setContentView(R.layout.activity_recognition)
         sheet = findViewById(R.id.recognitionSheet)
         applySheetHeight(ImeHeightTracker.resolveHeightPx(this))
@@ -178,6 +311,10 @@ class RecognitionActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        // The trampoline resolves its disclosure/eligibility read asynchronously; do not consume
+        // launchRequest until it either finishes the activity or falls back to showSheet().
+        if (trampolinePending) return
         if (launchRequest) {
             launchRequest = false
             startRecognition()
@@ -186,6 +323,11 @@ class RecognitionActivity : AppCompatActivity() {
             returningFromSettings = false
             refreshIdleHint()
         }
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
     }
 
     private fun refreshIdleHint() {
@@ -475,7 +617,7 @@ class RecognitionActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        if (requestActive) showError(R.string.recognition_start)
+        if (::status.isInitialized && requestActive) showError(R.string.recognition_start)
         super.onStop()
     }
 
