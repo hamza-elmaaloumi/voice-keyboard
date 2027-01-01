@@ -1,15 +1,18 @@
 package com.tyraen.voicekeyboard.feature.recognition
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.View
-import android.view.animation.DecelerateInterpolator
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.ProgressBar
@@ -20,7 +23,6 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.doOnPreDraw
 import androidx.core.view.updatePadding
 import com.tyraen.voicekeyboard.R
 import com.tyraen.voicekeyboard.app.ServiceLocator
@@ -28,6 +30,7 @@ import com.tyraen.voicekeyboard.core.config.AdvancedPreferences
 import com.tyraen.voicekeyboard.core.config.UserPreferences
 import com.tyraen.voicekeyboard.core.locale.InterfaceLanguageManager
 import com.tyraen.voicekeyboard.core.logging.DiagnosticLog
+import com.tyraen.voicekeyboard.core.ui.ImeHeightTracker
 import com.tyraen.voicekeyboard.feature.setup.AdvancedSettingsActivity
 import com.tyraen.voicekeyboard.feature.setup.MicPermission
 import com.tyraen.voicekeyboard.feature.setup.MicrophonePermissionActivity
@@ -83,22 +86,32 @@ class RecognitionActivity : AppCompatActivity() {
         options = AdvancedPreferences(this)
         access = RecognitionAccess.create(this, options)
         inputMode = intent.readRecognitionInput()
+        window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        // FLAG_NOT_FOCUSABLE was tested on the Redmi Note 13 (HyperOS): it keeps SwiftKey alive
+        // underneath, but leaves mCurrentFocus=null, drops Back so onBackPressed never runs, and
+        // can trigger HyperOS' no-focused-window ANR. Keep the panel focusable for reliable Back.
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(Activity.OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(Activity.OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        }
         setContentView(R.layout.activity_recognition)
         sheet = findViewById(R.id.recognitionSheet)
-        findViewById<RecognitionSheetLayout>(R.id.recognitionSheet).apply {
-            flexibleChildId = R.id.recognitionDraftCard
-            flexibleMinHeight = 0
-        }
+        applySheetHeight(ImeHeightTracker.resolveHeightPx(this))
         val root = findViewById<View>(R.id.recognitionRoot)
         val sheetBaseBottom = sheet.paddingBottom
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
             sheet.updatePadding(bottom = sheetBaseBottom + bars.bottom)
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            if (ime > 0) ImeHeightTracker.record(this, ime)
+            // Re-resolve on every inset pass so a rotation (handled in place) re-clamps the height.
+            applySheetHeight(ImeHeightTracker.resolveHeightPx(this, ime.takeIf { it > 0 }))
             insets
         }
         root.setOnClickListener { cancelRequest() }
@@ -132,7 +145,6 @@ class RecognitionActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = cancelRequest()
         })
-        animateSheetIn()
         stopObservingMode = ServiceLocator.onDeviceSpeech?.observeMode {
             val expected = activeRequestLocal ?: return@observeMode
             if (RecognitionAccess.localMode() != expected) {
@@ -144,16 +156,23 @@ class RecognitionActivity : AppCompatActivity() {
         render()
     }
 
-    private fun animateSheetIn() {
-        var animated = false
-        sheet.doOnPreDraw {
-            if (animated) return@doOnPreDraw
-            animated = true
-            val height = sheet.height
-            if (height <= 0) return@doOnPreDraw
-            sheet.translationY = height.toFloat()
-            sheet.animate().translationY(0f).setDuration(180L)
-                .setInterpolator(DecelerateInterpolator()).start()
+    /** The panel replaces the keyboard slot exactly, edge to edge and flush with the bottom. */
+    private fun applySheetHeight(heightPx: Int) {
+        if (heightPx <= 0 || !::sheet.isInitialized) return
+        val params = sheet.layoutParams
+        if (params.height == heightPx) return
+        params.height = heightPx
+        sheet.layoutParams = params
+    }
+
+    private fun finishWithoutTransition() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(Activity.OVERRIDE_TRANSITION_CLOSE, 0, 0)
+            finish()
+        } else {
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
         }
     }
 
@@ -321,7 +340,7 @@ class RecognitionActivity : AppCompatActivity() {
                     dispose()
                     setResult(RESULT_OK, Intent().putStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS, texts))
                     DiagnosticLog.record("Recognition", "Window returned result ($inputMode)")
-                    finish()
+                    finishWithoutTransition()
                 }
                 override fun onPartialResults(partialResults: Bundle?) {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -358,7 +377,7 @@ class RecognitionActivity : AppCompatActivity() {
 
     private fun cancelRequest() {
         dispose()
-        finish()
+        finishWithoutTransition()
     }
 
     private fun rejectRequest(reason: RecognitionInput) {

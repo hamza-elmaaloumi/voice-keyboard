@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- External dictation sheet: always dark, matching the keyboard's dark palette. -->
-    <color name="recognition_scrim">#99000000</color>
     <color name="recognition_sheet_bg">#FF1B1B1F</color>
     <color name="recognition_sheet_card">#FF2D2D32</color>
     <color name="recognition_sheet_card_pressed">#FF3B3B42</color>
