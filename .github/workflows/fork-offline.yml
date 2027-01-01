@@ -54,6 +54,15 @@ jobs:
           python3 -m unittest discover -s tools/sources
           ./gradlew testDebugUnitTest
 
+      - name: Save Gradle dependencies
+        if: steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ env.GRADLE_USER_HOME }}/caches
+            ${{ env.GRADLE_USER_HOME }}/wrapper
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
       - name: Restore dependency source archive cache
         uses: actions/cache@v5
         with:
@@ -167,12 +176,3 @@ jobs:
         with:
           name: VoiceKeyboard-${{ steps.version.outputs.name }}-${{ steps.version.outputs.sha }}
           path: app/build/outputs/apk/release/*.apk
-
-      - name: Save Gradle dependencies
-        if: steps.gradle-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            ${{ env.GRADLE_USER_HOME }}/caches
-            ${{ env.GRADLE_USER_HOME }}/wrapper
-          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
