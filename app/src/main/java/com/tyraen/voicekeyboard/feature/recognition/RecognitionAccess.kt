@@ -67,6 +67,8 @@ internal class RecognitionAccess(
 
         fun serverMode() = serverMode(ServiceLocator.expectsLocalEngine, ServiceLocator.onDeviceSpeech?.localEnabled)
 
+        fun localMode() = !serverMode()
+
         /** The active on-device model, only while on-device dictation is selected. */
         fun selectedLocalRoute(): OnDeviceSpeech.Route? =
             ServiceLocator.onDeviceSpeech?.takeIf { it.localEnabled }?.selectedRoute()

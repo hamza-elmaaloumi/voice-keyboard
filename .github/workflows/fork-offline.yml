@@ -55,7 +55,7 @@ jobs:
           ./gradlew testDebugUnitTest
 
       - name: Save Gradle dependencies
-        if: steps.gradle-cache.outputs.cache-hit != 'true'
+        if: always() && steps.gradle-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |

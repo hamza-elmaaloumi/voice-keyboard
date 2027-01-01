@@ -198,7 +198,7 @@ class RecognitionActivity : AppCompatActivity() {
     }
 
     /** A local recording stays on the phone, so it never asks for upload consent. */
-    private fun ensureMicrophone(): Boolean {
+    private suspend fun ensureMicrophone(): Boolean {
         if (MicPermission.isGranted(this)) return true
         showError(R.string.error_mic_permission)
         MicPermission.requestOrOpenSettings(this, ServiceLocator.preferenceStore)
