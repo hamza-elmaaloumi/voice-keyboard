@@ -177,6 +177,13 @@ class DictationRecognitionService : RecognitionService() {
                 request.route = route
                 val capture = MicrophoneCaptureSession(request.captureContext)
                 request.capture = capture
+                // An external window is driven by its Stop button: do not end on silence or an
+                // initial pause. The ten-minute ceiling matches the local capture limit.
+                val sessionLimits = if (windowProfile != null) RecognitionSession.Limits(
+                    maximumCaptureMs = OnDeviceSpeech.MAX_SECONDS * 1_000L,
+                    maximumRequestMs = OnDeviceSpeech.MAX_SECONDS * 1_000L,
+                    automaticStop = false
+                ) else RecognitionSession.Limits()
                 val session = RecognitionSession(
                     capture = object : RecognitionSession.Capture {
                         override fun start(onAmplitude: (Int) -> Unit): Boolean {
@@ -252,7 +259,8 @@ class DictationRecognitionService : RecognitionService() {
                         override fun onError(error: RecognitionSession.Error) {
                             complete(request) { error(errorCode(error)) }
                         }
-                    }
+                    },
+                    limits = sessionLimits
                 )
                 request.session = session
                 val config = if (route != null) TranscriptionConfig(

@@ -175,6 +175,37 @@ class RecognitionSessionTest {
         assertFalse(f.file.exists())
     }
 
+    @Test fun `manual stop limits ignore silence and initial pause until stop or ceiling`() = runTest {
+        val f = Fixture(this, RecognitionSession.Limits(automaticStop = false))
+        assertTrue(f.start())
+        repeat(10) { f.amplitude(0); advanceTimeBy(1_000) }
+        runCurrent()
+        assertTrue(f.session.isRecording)
+        assertTrue(f.errors.isEmpty())
+        assertEquals(0, f.calls)
+        f.amplitude(3000); advanceTimeBy(150); f.amplitude(3000)
+        advanceTimeBy(10_000); runCurrent()
+        assertTrue(f.session.isRecording)
+        assertEquals(0, f.calls)
+        f.session.stop()
+        runCurrent()
+        assertEquals(1, f.calls)
+        assertEquals(1, f.events.count { it == "end" })
+        assertEquals(1, f.events.count { it == "result:recognized words" })
+        assertFalse(f.microphoneHeld)
+        assertFalse(f.file.exists())
+    }
+
+    @Test fun `manual stop limits still enforce the capture ceiling`() = runTest {
+        val f = Fixture(this, RecognitionSession.Limits(maximumCaptureMs = 2_000, automaticStop = false))
+        f.start()
+        repeat(14) { f.amplitude(3000); advanceTimeBy(150) }
+        runCurrent()
+        assertEquals(1, f.calls)
+        assertEquals(1, f.events.count { it.startsWith("result:") })
+        assertFalse(f.microphoneHeld)
+    }
+
     @Test fun `initial silence ends with speech timeout and never uploads`() = runTest {
         val f = Fixture(this)
         f.start()
