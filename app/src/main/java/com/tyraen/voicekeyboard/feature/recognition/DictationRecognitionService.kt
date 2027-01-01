@@ -182,7 +182,9 @@ class DictationRecognitionService : RecognitionService() {
                         override fun start(onAmplitude: (Int) -> Unit): Boolean {
                             if (!MicPermission.isGranted(this@DictationRecognitionService)) throw SecurityException()
                             val began = if (route != null) {
-                                val early = runCatching { localDevice!!.beginEarly(route) }.getOrNull()
+                                // The external window always shows a live draft for TinyASR, even when
+                                // the keyboard live-preview preference is off.
+                                val early = runCatching { localDevice!!.beginEarly(route, preview = true) }.getOrNull()
                                 request.early = early
                                 early?.draft?.let { draft ->
                                     request.draftJob = scope.launch {

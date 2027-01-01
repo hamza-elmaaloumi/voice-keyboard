@@ -3,23 +3,31 @@ package com.tyraen.voicekeyboard.feature.recognition
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import android.widget.Button
-import android.widget.LinearLayout
+import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnPreDraw
+import androidx.core.view.updatePadding
 import com.tyraen.voicekeyboard.R
 import com.tyraen.voicekeyboard.app.ServiceLocator
 import com.tyraen.voicekeyboard.core.config.AdvancedPreferences
 import com.tyraen.voicekeyboard.core.config.UserPreferences
 import com.tyraen.voicekeyboard.core.locale.InterfaceLanguageManager
 import com.tyraen.voicekeyboard.core.logging.DiagnosticLog
-import com.tyraen.voicekeyboard.feature.ime.LiveDraftPanel
 import com.tyraen.voicekeyboard.feature.setup.AdvancedSettingsActivity
 import com.tyraen.voicekeyboard.feature.setup.MicPermission
 import com.tyraen.voicekeyboard.feature.setup.MicrophonePermissionActivity
@@ -33,16 +41,18 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
-/** Standard visible activity result for apps that launch ACTION_RECOGNIZE_SPEECH. */
+/** Compact bottom sheet that returns a standard activity result for ACTION_RECOGNIZE_SPEECH. */
 class RecognitionActivity : AppCompatActivity() {
     private val scope = MainScope()
+    private val sheetState = RecognitionSheetState()
+    private val draftBuffer = RecognitionDraftBuffer()
     private var recognizer: SpeechRecognizer? = null
-    private var listening = false
     private var requestActive = false
     private var launchRequest = false
     private var returningFromSettings = false
     private var openSetup = false
     private var openLocalSetup = false
+    private var messageRes: Int? = null
     private var generation = 0L
     private lateinit var options: AdvancedPreferences
     private lateinit var access: RecognitionAccess
@@ -51,12 +61,14 @@ class RecognitionActivity : AppCompatActivity() {
     private var activeRequestLocal: Boolean? = null
     private var windowRequest: String? = null
     private lateinit var inputMode: RecognitionInput
-    private lateinit var draft: LiveDraftPanel
+    private lateinit var draftController: RecognitionDraftController
     private lateinit var status: TextView
     private lateinit var button: Button
     private lateinit var useOnce: Button
     private lateinit var progress: ProgressBar
     private lateinit var settings: Button
+    private lateinit var stateIcon: ImageView
+    private lateinit var sheet: View
 
     override fun attachBaseContext(newBase: Context) =
         super.attachBaseContext(InterfaceLanguageManager.applyTo(newBase))
@@ -71,40 +83,56 @@ class RecognitionActivity : AppCompatActivity() {
         options = AdvancedPreferences(this)
         access = RecognitionAccess.create(this, options)
         inputMode = intent.readRecognitionInput()
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         setContentView(R.layout.activity_recognition)
+        sheet = findViewById(R.id.recognitionSheet)
+        findViewById<RecognitionSheetLayout>(R.id.recognitionSheet).apply {
+            flexibleChildId = R.id.recognitionDraftCard
+            flexibleMinHeight = 0
+        }
+        val root = findViewById<View>(R.id.recognitionRoot)
+        val sheetBaseBottom = sheet.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            sheet.updatePadding(bottom = sheetBaseBottom + bars.bottom)
+            insets
+        }
+        root.setOnClickListener { cancelRequest() }
+
         status = findViewById(R.id.recognitionStatus)
         button = findViewById(R.id.btnRecognitionStartStop)
         useOnce = findViewById(R.id.btnRecognitionUseOnce)
-        useOnce.setOnClickListener {
-            if (useOnce.isShown) startRecognition(allowOnce = true)
-        }
+        useOnce.setOnClickListener { startRecognition(allowOnce = true) }
         progress = findViewById(R.id.recognitionProgress)
+        stateIcon = findViewById(R.id.recognitionStateIcon)
         button.setOnClickListener {
-            if (listening) {
-                listening = false
-                button.isEnabled = false
-                status.setText(R.string.status_transcribing)
-                progress.visibility = View.VISIBLE
-                recognizer?.stopListening()
-            } else if (!requestActive) startRecognition()
-        }
-        findViewById<Button>(R.id.btnRecognitionCancel).setOnClickListener { dispose(); finish() }
-        settings = findViewById(R.id.btnRecognitionAdvanced)
-        settings.setOnClickListener {
-            returningFromSettings = true
-            val destination = if (openSetup) {
-                val local = if (openLocalSetup) ServiceLocator.onDeviceSpeech?.settingsActivity else null
-                Intent(this, local ?: SetupActivity::class.java)
-            } else {
-                val section = if (useOnce.isShown) R.string.recognition_offline_allow else R.string.recognition_apps_allow
-                Intent(this, AdvancedSettingsActivity::class.java).putExtra(SettingsMode.EXTRA_SECTION, section)
+            when (sheetState.phase) {
+                RecognitionPhase.RECORDING -> if (sheetState.stop()) beginTranscribing()
+                RecognitionPhase.IDLE, RecognitionPhase.ERROR -> startRecognition()
+                else -> Unit
             }
-            startActivity(destination)
         }
-        draft = LiveDraftPanel(this)
-        findViewById<LinearLayout>(R.id.recognitionContainer).addView(draft, 2, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        scope.launch { WindowRecognitionDraft.text.collect { draft.render(it) } }
+        findViewById<Button>(R.id.btnRecognitionCancel).setOnClickListener { cancelRequest() }
+        settings = findViewById(R.id.btnRecognitionAdvanced)
+        settings.setOnClickListener { openSettings() }
+        draftController = RecognitionDraftController(
+            findViewById(R.id.recognitionDraftCard),
+            findViewById(R.id.recognitionDraftScroll),
+            findViewById(R.id.recognitionDraftText)
+        )
+        scope.launch {
+            WindowRecognitionDraft.text.collect { value ->
+                if (draftBuffer.accept(value, sheetState.phase)) draftController.render(draftBuffer.text)
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = cancelRequest()
+        })
+        animateSheetIn()
         stopObservingMode = ServiceLocator.onDeviceSpeech?.observeMode {
             val expected = activeRequestLocal ?: return@observeMode
             if (RecognitionAccess.localMode() != expected) {
@@ -113,6 +141,20 @@ class RecognitionActivity : AppCompatActivity() {
                     R.string.local_missing_model else R.string.recognition_start)
             }
         }
+        render()
+    }
+
+    private fun animateSheetIn() {
+        var animated = false
+        sheet.doOnPreDraw {
+            if (animated) return@doOnPreDraw
+            animated = true
+            val height = sheet.height
+            if (height <= 0) return@doOnPreDraw
+            sheet.translationY = height.toFloat()
+            sheet.animate().translationY(0f).setDuration(180L)
+                .setInterpolator(DecelerateInterpolator()).start()
+        }
     }
 
     override fun onResume() {
@@ -120,22 +162,35 @@ class RecognitionActivity : AppCompatActivity() {
         if (launchRequest) {
             launchRequest = false
             startRecognition()
-        } else if (!requestActive && (returningFromSettings || useOnce.visibility == View.VISIBLE)) {
+        } else if (!requestActive && !sheetState.isActive &&
+            (returningFromSettings || sheetState.phase == RecognitionPhase.CONSENT)) {
             returningFromSettings = false
-            // Refresh the setup hint without recording or granting one-time consent.
-            if (!options.recognitionEnabled) showError(R.string.recognition_disabled)
-            else if (!inputMode.allowedInWindow) rejectRequest(inputMode)
-            else if (!RecognitionAccess.serverMode() && RecognitionAccess.selectedLocalRoute() == null) {
+            refreshIdleHint()
+        }
+    }
+
+    private fun refreshIdleHint() {
+        if (sheetState.phase == RecognitionPhase.REJECTED) return
+        // Refresh the setup hint without recording or granting one-time consent.
+        when {
+            !options.recognitionEnabled -> showError(R.string.recognition_disabled)
+            !inputMode.allowedInWindow -> rejectRequest(inputMode)
+            !RecognitionAccess.serverMode() && RecognitionAccess.selectedLocalRoute() == null ->
                 showError(R.string.local_missing_model)
-            } else if (useOnce.visibility != View.VISIBLE || options.allowProviderForOfflineRequests) {
+            sheetState.phase != RecognitionPhase.CONSENT || options.allowProviderForOfflineRequests ->
                 showError(R.string.recognition_start)
-            }
         }
     }
 
     private fun startRecognition(allowOnce: Boolean = false) {
         if (isFinishing || isDestroyed || requestActive) return
-        val previous = if (allowOnce) consentProfile ?: return else null
+        val previous = if (allowOnce) {
+            if (sheetState.phase != RecognitionPhase.CONSENT) return
+            consentProfile ?: return
+        } else {
+            if (sheetState.phase == RecognitionPhase.REJECTED) return
+            null
+        }
         if (!options.recognitionEnabled) {
             showError(R.string.recognition_disabled)
             return
@@ -151,11 +206,18 @@ class RecognitionActivity : AppCompatActivity() {
         } catch (_: Exception) {
             return rejectRequest(RecognitionInput.MALFORMED)
         }
+        if (allowOnce) {
+            if (!sheetState.allowOnce()) return
+        } else {
+            if (!sheetState.start()) return
+            consentProfile = null
+        }
+        messageRes = null
+        openSetup = false
+        openLocalSetup = false
         val attempt = ++generation
         requestActive = true
-        button.isEnabled = false
-        useOnce.visibility = View.GONE
-        progress.visibility = View.VISIBLE
+        render()
         scope.launch {
             val decision = try {
                 withTimeout(10_000) {
@@ -170,7 +232,6 @@ class RecognitionActivity : AppCompatActivity() {
             }
             if (generation != attempt || isFinishing || isDestroyed) return@launch
             requestActive = false
-            progress.visibility = View.INVISIBLE
             when (decision) {
                 RecognitionAccess.Denied.DISABLED -> showError(R.string.recognition_disabled)
                 RecognitionAccess.Denied.LOCAL_MODEL -> showError(R.string.local_missing_model)
@@ -184,9 +245,10 @@ class RecognitionActivity : AppCompatActivity() {
                     input.needsConsent(options.allowProviderForOfflineRequests, allowOnce) -> {
                         consentProfile = decision.preferences
                         activeRequestLocal = false
-                        status.setText(R.string.recognition_offline_prompt)
-                        button.visibility = View.GONE
-                        useOnce.visibility = View.VISIBLE
+                        if (sheetState.needsConsent()) {
+                            messageRes = R.string.recognition_offline_prompt
+                            render()
+                        }
                     }
                     else -> requestService(input, RecognitionAccess.RequestContext.Server(decision.preferences))
                 }
@@ -216,12 +278,8 @@ class RecognitionActivity : AppCompatActivity() {
             putExtra(WindowRecognitionProfiles.EXTRA, windowRequest)
             input.languageTag?.let { putExtra(RecognizerIntent.EXTRA_LANGUAGE, it) }
         }
-        useOnce.visibility = View.GONE
-        button.visibility = View.VISIBLE
         requestActive = true
-        button.isEnabled = false
-        progress.visibility = View.VISIBLE
-        status.setText(R.string.recognition_start)
+        render()
         try {
             val speech = SpeechRecognizer.createSpeechRecognizer(
                 this, ComponentName(this, DictationRecognitionService::class.java))
@@ -231,21 +289,15 @@ class RecognitionActivity : AppCompatActivity() {
             speech.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (!current()) return
-                    listening = true
-                    button.isEnabled = true
-                    button.setText(R.string.test_stop)
-                    status.setText(R.string.status_recording)
-                    progress.visibility = View.INVISIBLE
+                    if (!sheetState.ready()) return
+                    render()
                 }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
                     if (!current()) return
-                    listening = false
-                    button.isEnabled = false
-                    status.setText(R.string.status_transcribing)
-                    progress.visibility = View.VISIBLE
+                    if (sheetState.endOfSpeech()) render()
                 }
                 override fun onError(error: Int) {
                     if (!current()) return
@@ -259,8 +311,13 @@ class RecognitionActivity : AppCompatActivity() {
                 }
                 override fun onResults(results: Bundle?) {
                     if (!current()) return
-                    val texts = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    if (texts.isNullOrEmpty()) { showError(R.string.test_status_no_speech); return }
+                    val texts = recognitionResultPayload(
+                        results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+                    if (texts == null) {
+                        showError(R.string.test_status_no_speech)
+                        return
+                    }
+                    if (!sheetState.acceptResult()) return
                     dispose()
                     setResult(RESULT_OK, Intent().putStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS, texts))
                     DiagnosticLog.record("Recognition", "Window returned result ($inputMode)")
@@ -276,25 +333,103 @@ class RecognitionActivity : AppCompatActivity() {
         }
     }
 
+    /** Stop is single-shot: the button and the state machine both reject a second press. */
+    private fun beginTranscribing() {
+        render()
+        runCatching { recognizer?.stopListening() }
+    }
+
+    private fun openSettings() {
+        if (!sheetState.showsSettings) return
+        returningFromSettings = true
+        val destination = if (openSetup) {
+            val local = if (openLocalSetup) ServiceLocator.onDeviceSpeech?.settingsActivity else null
+            Intent(this, local ?: SetupActivity::class.java)
+        } else {
+            val section = if (sheetState.phase == RecognitionPhase.CONSENT) {
+                R.string.recognition_offline_allow
+            } else {
+                R.string.recognition_apps_allow
+            }
+            Intent(this, AdvancedSettingsActivity::class.java).putExtra(SettingsMode.EXTRA_SECTION, section)
+        }
+        startActivity(destination)
+    }
+
+    private fun cancelRequest() {
+        dispose()
+        finish()
+    }
+
     private fun rejectRequest(reason: RecognitionInput) {
         DiagnosticLog.record("Recognition", "Window rejected request ($reason)")
-        showError(R.string.recognition_unsupported)
-        // Neither retrying the same input nor changing provider settings can fix it.
-        button.visibility = View.GONE
-        settings.visibility = View.GONE
+        dispose()
+        messageRes = R.string.recognition_unsupported
+        openSetup = false
+        openLocalSetup = false
+        sheetState.reject()
+        render()
     }
 
     private fun showError(message: Int) {
         dispose()
-        status.setText(message)
-        progress.visibility = View.INVISIBLE
-        useOnce.visibility = View.GONE
-        button.visibility = View.VISIBLE
-        button.isEnabled = true
-        button.setText(R.string.recognition_start)
+        messageRes = message
         openLocalSetup = message == R.string.local_missing_model
         openSetup = openLocalSetup || message == R.string.guide_save
-        settings.setText(if (openSetup) R.string.guide_settings else R.string.settings_additional_features)
+        sheetState.error()
+        render()
+    }
+
+    private fun render() {
+        val phase = sheetState.phase
+        val statusRes = when (phase) {
+            RecognitionPhase.CHECKING -> R.string.recognition_start
+            RecognitionPhase.RECORDING -> R.string.status_recording
+            RecognitionPhase.TRANSCRIBING -> R.string.status_transcribing
+            else -> messageRes ?: R.string.recognition_start
+        }
+        status.setText(statusRes)
+        status.maxLines = if (sheetState.isActive) 2 else 6
+
+        when (sheetState.primaryControl) {
+            RecognitionPrimaryControl.START -> {
+                button.visibility = View.VISIBLE
+                button.isEnabled = true
+                button.setText(R.string.recognition_start)
+            }
+            RecognitionPrimaryControl.CHECKING -> {
+                button.visibility = View.VISIBLE
+                button.isEnabled = false
+                button.setText(R.string.recognition_start)
+            }
+            RecognitionPrimaryControl.STOP -> {
+                button.visibility = View.VISIBLE
+                button.isEnabled = true
+                button.setText(R.string.test_stop)
+            }
+            RecognitionPrimaryControl.TRANSCRIBING -> {
+                button.visibility = View.VISIBLE
+                button.isEnabled = false
+                button.setText(R.string.status_transcribing)
+            }
+            RecognitionPrimaryControl.HIDDEN -> button.visibility = View.GONE
+        }
+        useOnce.visibility = if (phase == RecognitionPhase.CONSENT) View.VISIBLE else View.GONE
+        progress.visibility = if (phase == RecognitionPhase.CHECKING ||
+            phase == RecognitionPhase.TRANSCRIBING) View.VISIBLE else View.INVISIBLE
+        if (sheetState.showsSettings) {
+            settings.visibility = View.VISIBLE
+            settings.setText(if (openSetup) R.string.guide_settings else R.string.settings_additional_features)
+        } else {
+            settings.visibility = View.GONE
+        }
+        val tintRes = when (phase) {
+            RecognitionPhase.RECORDING -> R.color.recognition_recording
+            RecognitionPhase.TRANSCRIBING -> R.color.recognition_transcribing
+            RecognitionPhase.ERROR -> R.color.recognition_warning
+            else -> R.color.recognition_sheet_accent
+        }
+        stateIcon.setColorFilter(ContextCompat.getColor(this, tintRes))
     }
 
     private fun dispose() {
@@ -306,9 +441,10 @@ class RecognitionActivity : AppCompatActivity() {
         val old = recognizer
         recognizer = null
         requestActive = false
-        listening = false
         runCatching { old?.cancel() }
         runCatching { old?.destroy() }
+        WindowRecognitionDraft.clear()
+        if (draftBuffer.clear() && ::draftController.isInitialized) draftController.render(null)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
