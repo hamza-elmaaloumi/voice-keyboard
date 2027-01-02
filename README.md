@@ -1,5 +1,9 @@
 # Voice Keyboard
 
+> **Fork handoff:** This fork adds offline TinyASR external dictation for `RECOGNIZE_SPEECH` callers, live preview, manual stop, a focusable fallback sheet and optional IME-slot swap.
+> See [FORK_HANDOFF.md](FORK_HANDOFF.md) for full history, architecture, CI/device workflow and safety rules.
+> Agent workflow skills are preserved in [`.opencode/skills/`](.opencode/skills/).
+
 Voice Keyboard is an open-source Android speech-to-text keyboard with offline dictation and swipe typing. On Android 10+ with 64-bit ARM, tap **Download and start** on first launch to [set up offline dictation](#setup) without an account or API key. On Android 7.0+, you can also use your own server or a provider for automatic speech recognition (ASR).
 
 [**Download the latest stable APK**](https://github.com/rustemar/voice-keyboard/releases/latest/download/VoiceKeyboard.apk) · [Release notes](https://github.com/rustemar/voice-keyboard/releases/latest) · [F-Droid](https://f-droid.org/packages/com.tyraen.voicekeyboard/) · [Website](https://voice.rustemar.dev/) · [FAQ](#faq) · [Source and build instructions](SOURCE.md)
